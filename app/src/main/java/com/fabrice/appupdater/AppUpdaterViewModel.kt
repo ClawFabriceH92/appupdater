@@ -6,7 +6,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.fabrice.appupdater.update.AutoUpdater
 import com.fabrice.appupdater.update.UpdateChecker
-import com.fabrice.appupdater.update.UpdateCoordinator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,9 +27,7 @@ data class AppUiState(
 
 class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val _apps = MutableStateFlow<List<AppUiState>>(AppCatalog.apps.map {
-        AppUiState(entry = it)
-    })
+    private val _apps = MutableStateFlow<List<AppUiState>>(AppCatalog.apps.map { AppUiState(entry = it) })
     val apps: StateFlow<List<AppUiState>> = _apps.asStateFlow()
 
     private val _checking = MutableStateFlow(false)
@@ -41,14 +38,6 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _statusLine = MutableStateFlow("")
     val statusLine: StateFlow<String> = _statusLine.asStateFlow()
-
-    init {
-        UpdateCoordinator.addListener(object : UpdateCoordinator.Listener {
-            override fun onQueueChanged() {
-                refreshDownloadedState()
-            }
-        })
-    }
 
     /** Version installée d'une app (ou null si absente). */
     private fun installedVersion(pkg: String): String? = try {
@@ -102,7 +91,7 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Télécharge les APK des apps à mettre à jour (installation en cascade ensuite). */
+    /** Télécharge les APK (téléchargement direct, vérifié) puis installe en cascade. */
     fun updateAll() {
         if (_updating.value) return
         if (!AutoUpdater.canRequestInstalls(getApplication())) {
@@ -117,37 +106,42 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _updating.value = true
-        _statusLine.value = "Téléchargement de ${targets.size} mise(s) à jour…"
+        val dir = File(getApplication<Application>().getExternalFilesDir(null), "updates")
+        dir.mkdirs()
+
         viewModelScope.launch {
-            val updated = _apps.value.map { state ->
-                if (targets.any { it.entry.packageName == state.entry.packageName }) {
-                    state.copy(status = AppStatus.DOWNLOADING)
-                } else state
-            }
-            _apps.value = updated
+            var done = 0
+            val total = targets.size
+            val results = mutableMapOf<String, Boolean>()
+            _statusLine.value = "Téléchargement 0/$total…"
             targets.forEach { state ->
-                if (state.apkUrl != null) {
-                    val id = AutoUpdater.download(
-                        getApplication(), state.entry.label, state.apkUrl, state.latestVersion ?: "?",
-                    )
-                    UpdateCoordinator.registerDownload(id, state.entry.label)
+                _apps.value = _apps.value.map {
+                    if (it.entry.packageName == state.entry.packageName) it.copy(status = AppStatus.DOWNLOADING) else it
+                }
+                val safeKey = state.entry.label.lowercase().replace(" ", "-")
+                val dest = File(dir, "$safeKey-v${state.latestVersion ?: "?"}.apk")
+                val ok = state.apkUrl != null && AutoUpdater.downloadToFile(state.apkUrl, dest)
+                results[state.entry.packageName] = ok
+                done++
+                _statusLine.value = "Téléchargement $done/$total…"
+            }
+            // Mise à jour des statuts après téléchargements
+            _apps.value = _apps.value.map { state ->
+                when (results[state.entry.packageName]) {
+                    true -> state.copy(status = AppStatus.READY, message = "APK prêt")
+                    false -> state.copy(status = AppStatus.ERROR, message = "Téléchargement échoué")
+                    else -> state
                 }
             }
-            _statusLine.value = "Téléchargements lancés — installations dès réception."
+            val okCount = results.values.count { it }
+            if (okCount == 0) {
+                _updating.value = false
+                _statusLine.value = "❌ Aucun APK téléchargé — vérifie la connexion et réessaie."
+                return@launch
+            }
+            _statusLine.value = "$okCount APK prêts — installation…"
+            installNextFromQueue()
         }
-    }
-
-    /** Rafraîchit l'état des apps dont l'APK est prêt (file d'installation). */
-    private fun refreshDownloadedState() {
-        val readyFiles = pendingFiles()
-        if (readyFiles.isEmpty()) return
-        val updated = _apps.value.map { state ->
-            if (readyFiles.any { it.name.startsWith(state.entry.label.lowercase().replace(" ", "-")) }) {
-                state.copy(status = AppStatus.READY, message = "APK prêt — installation…")
-            } else state
-        }
-        _apps.value = updated
-        _statusLine.value = "APK prêts — installation en cours…"
     }
 
     /** Fichiers APK téléchargés dans le dossier updates. */
@@ -160,26 +154,20 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
     fun installNextFromQueue() {
         val app = getApplication<Application>()
         if (!AutoUpdater.canRequestInstalls(app)) {
+            _updating.value = false
             _statusLine.value = "Autorise l'installation d'apps inconnues pour continuer."
             return
         }
         val file = pendingFiles().firstOrNull()
         if (file != null) {
             AutoUpdater.install(app, file)
-            // CRUCIAL : supprimer l'APK après le lancement de l'installation,
-            // sinon onResume le retrouve et relance l'installation en boucle.
+            // Supprimer après le lancement : sinon onResume relance en boucle.
             file.delete()
             _statusLine.value = "Installation : ${file.name} — valide puis reviens pour la suite."
         } else {
             _updating.value = false
             _statusLine.value = "✅ Toutes les mises à jour installées (ou en attente de validation)."
-            // Re-vérifier l'état
             checkAll()
         }
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        // listeners nettoyés par le GC de l'objet, rien de particulier
     }
 }

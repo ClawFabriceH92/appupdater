@@ -1,28 +1,56 @@
 package com.fabrice.appupdater.update
 
-import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
- * Téléchargement (DownloadManager) et installation (FileProvider + ACTION_VIEW)
- * des APK.
+ * Téléchargement direct (HttpURLConnection) et installation (FileProvider +
+ * ACTION_VIEW) des APK.
+ *
+ * DownloadManager est VOLONTAIREMENT évité : il échoue sur les redirections
+ * GitHub → CDN (objects.githubusercontent.com) et produit des fichiers corrompus
+ * (« analyse du package » impossible). Le téléchargement direct suit les
+ * redirections et vérifie l'en-tête ZIP de l'APK.
  */
 object AutoUpdater {
 
-    /** Télécharge l'APK dans files/updates/<appKey>-v<version>.apk. Retourne le download id. */
-    fun download(context: Context, appKey: String, url: String, version: String): Long {
-        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val safeKey = appKey.replace(" ", "-").lowercase()
-        val request = DownloadManager.Request(Uri.parse(url))
-            .setTitle("AppUpdater — $appKey v$version")
-            .setDescription("Téléchargement de la mise à jour…")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(context, "updates", "$safeKey-v$version.apk")
-        return dm.enqueue(request)
+    /** Télécharge l'APK (en suivant les redirections GitHub) et vérifie qu'il est valide. */
+    suspend fun downloadToFile(url: String, dest: File): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "AppUpdater")
+            conn.setRequestProperty("Accept", "application/vnd.android.package-archive")
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 30_000
+            conn.connect()
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return@withContext false
+            }
+            dest.parentFile?.mkdirs()
+            val input = conn.inputStream
+            try {
+                dest.outputStream().use { out -> input.copyTo(out) }
+            } finally {
+                input.close()
+                conn.disconnect()
+            }
+            // Vérifie que c'est bien un APK/ZIP (pas une page HTML d'erreur)
+            val head = dest.readBytes().take(4)
+            head.size == 4 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
+        } catch (_: Exception) {
+            dest.delete()
+            false
+        }
     }
 
     /** Lance l'installation d'un APK téléchargé. */
