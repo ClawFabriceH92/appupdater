@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AppUpdater" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0D47A1</item>
+        <item name="android:navigationBarColor">#0A1F38</item>
+        <item name="android:windowBackground">#0D1B2A</item>
+    </style>
+</resources>
