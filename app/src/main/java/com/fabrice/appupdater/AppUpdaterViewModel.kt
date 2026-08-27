@@ -166,6 +166,9 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
         val file = pendingFiles().firstOrNull()
         if (file != null) {
             AutoUpdater.install(app, file)
+            // CRUCIAL : supprimer l'APK après le lancement de l'installation,
+            // sinon onResume le retrouve et relance l'installation en boucle.
+            file.delete()
             _statusLine.value = "Installation : ${file.name} — valide puis reviens pour la suite."
         } else {
             _updating.value = false
