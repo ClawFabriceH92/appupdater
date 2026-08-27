@@ -1,14 +1,14 @@
 package com.fabrice.appupdater
 
-import android.Manifest
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,22 +32,30 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.fabrice.appupdater.update.AutoUpdater
 
 class MainActivity : ComponentActivity() {
 
@@ -61,12 +69,6 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
-    override fun onResume() {
-        super.onResume()
-        // Retour de l'installateur Android : enchaîne l'installation suivante.
-        viewModel.installNextFromQueue()
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -76,7 +78,41 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
     val checking by viewModel.checking.collectAsState()
     val updating by viewModel.updating.collectAsState()
     val statusLine by viewModel.statusLine.collectAsState()
+    val installRequest by viewModel.installRequest.collectAsState()
     val context = LocalContext.current
+
+    // L'autorisation « sources inconnues » se donne dans les Paramètres : on la
+    // relit à chaque retour dans l'app pour que l'avertissement disparaisse.
+    var canInstall by remember { mutableStateOf(AutoUpdater.canRequestInstalls(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canInstall = AutoUpdater.canRequestInstalls(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val installLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        // Le code de retour de l'installateur n'est pas fiable : le ViewModel
+        // conclut en relisant la version réellement installée.
+        viewModel.onInstallerClosed()
+    }
+
+    LaunchedEffect(installRequest) {
+        val request = installRequest ?: return@LaunchedEffect
+        try {
+            installLauncher.launch(AutoUpdater.installIntent(context, request.file))
+            viewModel.onInstallerLaunched()
+        } catch (e: Exception) {
+            viewModel.onInstallerLaunched()
+            viewModel.onInstallerFailed(e.message ?: "installateur introuvable")
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.checkAll()
@@ -114,7 +150,7 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
                 }
                 Button(
                     onClick = {
-                        if (canInstall(context)) {
+                        if (canInstall) {
                             viewModel.updateAll()
                         } else {
                             openInstallSettings(context)
@@ -128,7 +164,7 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
                     Text("Tout mettre à jour")
                 }
             }
-            if (!canInstall(context)) {
+            if (!canInstall) {
                 Text(
                     "⚠️ Autorise « installer des apps inconnues » pour AppUpdater (Paramètres → AppUpdater).",
                     style = MaterialTheme.typography.bodySmall,
@@ -141,6 +177,10 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.padding(vertical = 8.dp),
             )
+            if (updating) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+            }
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.weight(1f),
@@ -164,14 +204,7 @@ private fun AppRow(state: AppUiState) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(state.entry.label, fontWeight = FontWeight.Bold)
-                when {
-                    state.installedVersion == null -> Text("Non installée", style = MaterialTheme.typography.bodySmall)
-                    state.latestVersion != null -> Text(
-                        "Installée v${state.installedVersion} → dispo v${state.latestVersion}",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    else -> Text("Installée v${state.installedVersion}", style = MaterialTheme.typography.bodySmall)
-                }
+                Text(versionLine(state), style = MaterialTheme.typography.bodySmall)
                 if (state.message.isNotEmpty()) {
                     Text(state.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
@@ -179,6 +212,15 @@ private fun AppRow(state: AppUiState) {
             StatusBadge(state.status)
         }
     }
+}
+
+private fun versionLine(state: AppUiState): String = when {
+    state.installedVersion == null && state.latestVersion == null -> "Non installée"
+    state.installedVersion == null -> "Non installée — dispo v${state.latestVersion}"
+    state.latestVersion == null -> "Installée v${state.installedVersion}"
+    state.status == AppStatus.UPDATE_AVAILABLE ->
+        "Installée v${state.installedVersion} → dispo v${state.latestVersion}"
+    else -> "Installée v${state.installedVersion}"
 }
 
 @Composable
@@ -190,6 +232,7 @@ private fun StatusBadge(status: AppStatus) {
         AppStatus.NOT_INSTALLED -> Color(0xFF6A1B9A) to "À installer"
         AppStatus.DOWNLOADING -> Color(0xFFFF9800) to "Téléchargement…"
         AppStatus.READY -> Color(0xFF00838F) to "Prêt"
+        AppStatus.INSTALLING -> Color(0xFF00838F) to "Installation…"
         AppStatus.ERROR -> Color(0xFFC62828) to "Erreur"
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -208,12 +251,7 @@ private fun StatusBadge(status: AppStatus) {
     }
 }
 
-private fun canInstall(context: android.content.Context): Boolean =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        context.packageManager.canRequestPackageInstalls()
-    } else true
-
-private fun openInstallSettings(context: android.content.Context) {
+private fun openInstallSettings(context: Context) {
     val intent = Intent(
         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
         Uri.parse("package:${context.packageName}"),
