@@ -2,6 +2,9 @@ package com.fabrice.appupdater.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -168,15 +171,46 @@ object AutoUpdater {
         expectedPackage: String,
         expectedSha256: String,
     ): String? {
-        val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+        val info = pm.getPackageArchiveInfo(file.absolutePath, flags)
             ?: return "APK illisible"
         if (info.packageName != expectedPackage) {
             return "APK inattendu (${info.packageName})"
+        }
+        // Une version déjà installée avec une autre clé fera échouer l'installateur
+        // sur un message obscur (« package en conflit ») : on prévient avant.
+        val apkCert = signingCertSha(info)
+        val installedCert = try {
+            @Suppress("DEPRECATION")
+            signingCertSha(pm.getPackageInfo(expectedPackage, flags))
+        } catch (_: Exception) {
+            null   // pas encore installée
+        }
+        if (apkCert != null && installedCert != null && apkCert != installedCert) {
+            return "Signature différente de la version installée : désinstalle-la puis réinstalle-la"
         }
         if (expectedSha256.isNotBlank() && !sha256(file).equals(expectedSha256, ignoreCase = true)) {
             return "Empreinte différente du catalogue"
         }
         return null
+    }
+
+    private fun signingCertSha(info: PackageInfo): String? {
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        val sig = sigs?.firstOrNull() ?: return null
+        return MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+            .joinToString("") { "%02x".format(it) }
     }
 
     private fun sha256(file: File): String {
