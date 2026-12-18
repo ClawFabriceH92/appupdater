@@ -1,18 +1,18 @@
 {
-  "generatedAt": "2026-12-18T16:25:20Z",
+  "generatedAt": "2026-12-18T16:44:24Z",
   "apps": [
     {
       "repo": "ClawFabriceH92/appupdater",
       "name": "appupdater",
       "label": "AppUpdater",
       "packageName": "com.fabrice.appupdater",
-      "version": "1.0.3",
-      "tag": "latest",
-      "apkName": "appupdater-v1.0.3.apk",
-      "apkUrl": "https://github.com/ClawFabriceH92/appupdater/releases/download/latest/appupdater-v1.0.3.apk",
-      "sizeBytes": 10706205,
-      "sha256": "1b2b7564b75bdf69847fcf7a57f5b61edc271cc97d360377ed04869ed19846c0",
-      "publishedAt": "2026-08-27T11:04:55Z"
+      "version": "2.0.1",
+      "tag": "v2.0.1",
+      "apkName": "appupdater-v2.0.1.apk",
+      "apkUrl": "https://github.com/ClawFabriceH92/appupdater/releases/download/v2.0.1/appupdater-v2.0.1.apk",
+      "sizeBytes": 10722613,
+      "sha256": "546e41374aa26b6bed319d52b088044edf4c948a408afcf2897bde3137efed00",
+      "publishedAt": "2026-12-18T16:42:52Z"
     },
     {
       "repo": "ClawFabriceH92/armoire",
