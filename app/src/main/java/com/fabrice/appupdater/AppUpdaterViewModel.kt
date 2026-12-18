@@ -157,7 +157,9 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
     /** Installe toutes les apps non installées et toutes les mises à jour disponibles. */
     fun installAll() {
         if (_updating.value || _checking.value) return
-        val targets = _apps.value.filter { isActionable(it.status) }
+        val targets = _apps.value.filter {
+            it.status == AppStatus.NOT_INSTALLED || it.status == AppStatus.UPDATE_AVAILABLE
+        }
         if (targets.isEmpty()) {
             _statusLine.value = "Rien à installer — tout est à jour."
             return
@@ -334,8 +336,8 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
         _updating.value = false
         updatesDir().listFiles()?.forEach { it.delete() }
         _statusLine.value = error ?: buildString {
-            append(if (installedCount > 0) "✅ $installedCount app(s) installée(s)" else "Aucune app installée")
-            if (skippedCount > 0) append(" — $skippedCount non confirmée(s)")
+            append(if (installedCount > 0) "✅ $installedCount app(s) installée(s)" else "Terminé")
+            if (skippedCount > 0) append(" — $skippedCount échec(s) ou non confirmée(s)")
         }
     }
 

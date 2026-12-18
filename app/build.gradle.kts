@@ -29,8 +29,8 @@ android {
         applicationId = "com.fabrice.appupdater"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.0.1"
+        versionCode = 7
+        versionName = "2.0.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
