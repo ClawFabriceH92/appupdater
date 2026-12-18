@@ -136,8 +136,22 @@ def main() -> int:
         "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "apps": apps,
     }
-    OUT.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n")
     META_FILE.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+
+    # Ne réécrit le fichier que si la liste change vraiment (generatedAt seul ne
+    # justifie pas un commit quotidien).
+    unchanged = False
+    if OUT.exists():
+        try:
+            old = json.loads(OUT.read_text())
+            unchanged = old.get("apps") == apps
+        except Exception:
+            unchanged = False
+    if unchanged:
+        print(f"{len(apps)} app(s) — catalogue inchangé")
+        return 0
+
+    OUT.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n")
     print(f"{len(apps)} app(s) -> {OUT}")
 
     if push:
