@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore:
+      - catalog.json
+      - tools/**
   workflow_dispatch:
 
 permissions:

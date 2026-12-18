@@ -10,8 +10,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,21 +25,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,12 +54,14 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -71,6 +82,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class Filtre(val libelle: String) {
+    TOUTES("Toutes"),
+    A_INSTALLER("À installer"),
+    MISES_A_JOUR("MAJ"),
+    INSTALLEES("Installées"),
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
@@ -80,6 +98,9 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
     val statusLine by viewModel.statusLine.collectAsState()
     val installRequest by viewModel.installRequest.collectAsState()
     val context = LocalContext.current
+
+    var recherche by rememberSaveable { mutableStateOf("") }
+    var filtre by rememberSaveable { mutableStateOf(Filtre.TOUTES.name) }
 
     // L'autorisation « sources inconnues » se donne dans les Paramètres : on la
     // relit à chaque retour dans l'app pour que l'avertissement disparaisse.
@@ -118,6 +139,29 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
         viewModel.checkAll()
     }
 
+    val aInstaller = apps.count { it.status == AppStatus.NOT_INSTALLED }
+    val majDispo = apps.count { it.status == AppStatus.UPDATE_AVAILABLE }
+    val installees = apps.count { it.installedVersion != null }
+    val aFaire = aInstaller + majDispo
+    val filtreActif = Filtre.valueOf(filtre)
+
+    val visibles = remember(apps, recherche, filtre) {
+        val requete = recherche.trim().lowercase()
+        apps.filter { etat ->
+            val okFiltre = when (filtreActif) {
+                Filtre.TOUTES -> true
+                Filtre.A_INSTALLER -> etat.status == AppStatus.NOT_INSTALLED
+                Filtre.MISES_A_JOUR -> etat.status == AppStatus.UPDATE_AVAILABLE
+                Filtre.INSTALLEES -> etat.installedVersion != null
+            }
+            val okRecherche = requete.isEmpty() ||
+                etat.entry.label.lowercase().contains(requete) ||
+                etat.entry.repo.lowercase().contains(requete) ||
+                etat.entry.packageName.lowercase().contains(requete)
+            okFiltre && okRecherche
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(title = { Text("AppUpdater") })
@@ -150,18 +194,14 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
                 }
                 Button(
                     onClick = {
-                        if (canInstall) {
-                            viewModel.updateAll()
-                        } else {
-                            openInstallSettings(context)
-                        }
+                        if (canInstall) viewModel.installAll() else openInstallSettings(context)
                     },
-                    enabled = !checking && !updating,
-                    modifier = Modifier.weight(1f),
+                    enabled = !checking && !updating && aFaire > 0,
+                    modifier = Modifier.weight(1.3f),
                 ) {
                     Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Tout mettre à jour")
+                    Spacer(Modifier.width(6.dp))
+                    Text("Tout installer ($aFaire)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (!canInstall) {
@@ -181,12 +221,92 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(8.dp))
             }
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                items(apps, key = { it.entry.packageName }) { state ->
-                    AppRow(state)
+
+            if (apps.isNotEmpty()) {
+                OutlinedTextField(
+                    value = recherche,
+                    onValueChange = { recherche = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Rechercher une app") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (recherche.isNotEmpty()) {
+                            IconButton(onClick = { recherche = "" }) {
+                                Icon(Icons.Default.Clear, contentDescription = "Effacer")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Filtre.entries.forEach { f ->
+                        val compte = when (f) {
+                            Filtre.TOUTES -> apps.size
+                            Filtre.A_INSTALLER -> aInstaller
+                            Filtre.MISES_A_JOUR -> majDispo
+                            Filtre.INSTALLEES -> installees
+                        }
+                        FilterChip(
+                            selected = filtreActif == f,
+                            onClick = { filtre = f.name },
+                            label = { Text("${f.libelle} ($compte)") },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+
+            if (apps.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (checking) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator()
+                            Spacer(Modifier.height(12.dp))
+                            Text("Chargement des apps…")
+                        }
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(statusLine, style = MaterialTheme.typography.bodyMedium)
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(onClick = { viewModel.checkAll() }) { Text("Réessayer") }
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
+                    if (visibles.isEmpty()) {
+                        item {
+                            Text(
+                                "Aucune app ne correspond à ce filtre.",
+                                modifier = Modifier.padding(vertical = 24.dp),
+                            )
+                        }
+                    }
+                    items(visibles, key = { it.entry.packageName }) { state ->
+                        AppRow(
+                            state = state,
+                            actif = !checking && !updating,
+                            onInstall = {
+                                if (canInstall) viewModel.installOne(state.entry.packageName)
+                                else openInstallSettings(context)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -194,61 +314,109 @@ fun AppUpdaterScreen(viewModel: AppUpdaterViewModel) {
 }
 
 @Composable
-private fun AppRow(state: AppUiState) {
+private fun AppRow(
+    state: AppUiState,
+    actif: Boolean,
+    onInstall: () -> Unit,
+) {
     Card(modifier = Modifier.fillMaxWidth()) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f)) {
-                Text(state.entry.label, fontWeight = FontWeight.Bold)
-                Text(versionLine(state), style = MaterialTheme.typography.bodySmall)
-                if (state.message.isNotEmpty()) {
-                    Text(state.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(state.entry.label, fontWeight = FontWeight.Bold)
+                    Text(
+                        detailLine(state),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (state.message.isNotEmpty()) {
+                        Text(
+                            state.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state.status == AppStatus.ERROR) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
+                Spacer(Modifier.width(8.dp))
+                StatusAction(state, actif, onInstall)
             }
-            StatusBadge(state.status)
+            if (state.status == AppStatus.DOWNLOADING && state.progress >= 0) {
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { state.progress.coerceIn(0, 100) / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 }
 
-private fun versionLine(state: AppUiState): String = when {
-    state.installedVersion == null && state.latestVersion == null -> "Non installée"
-    state.installedVersion == null -> "Non installée — dispo v${state.latestVersion}"
-    state.latestVersion == null -> "Installée v${state.installedVersion}"
-    state.status == AppStatus.UPDATE_AVAILABLE ->
-        "Installée v${state.installedVersion} → dispo v${state.latestVersion}"
-    else -> "Installée v${state.installedVersion}"
+@Composable
+private fun StatusAction(state: AppUiState, actif: Boolean, onInstall: () -> Unit) {
+    when (state.status) {
+        AppStatus.CHECKING -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        AppStatus.UP_TO_DATE -> Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Default.CheckCircle,
+                contentDescription = null,
+                tint = Color(0xFF2E7D32),
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text("À jour", color = Color(0xFF2E7D32), style = MaterialTheme.typography.bodySmall)
+        }
+        AppStatus.NOT_INSTALLED, AppStatus.UPDATE_AVAILABLE, AppStatus.ERROR -> Button(
+            onClick = onInstall,
+            enabled = actif,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Text(
+                when (state.status) {
+                    AppStatus.NOT_INSTALLED -> "Installer"
+                    AppStatus.UPDATE_AVAILABLE -> "Mettre à jour"
+                    else -> "Réessayer"
+                },
+                maxLines = 1,
+            )
+        }
+        AppStatus.DOWNLOADING -> Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(
+                progress = { (state.progress.coerceIn(0, 100)) / 100f },
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("${state.progress.coerceAtLeast(0)} %", style = MaterialTheme.typography.bodySmall)
+        }
+        AppStatus.INSTALLING -> Text(
+            "À valider…",
+            color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        AppStatus.READY -> Text("Prêt", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+    }
 }
 
-@Composable
-private fun StatusBadge(status: AppStatus) {
-    val (color, text) = when (status) {
-        AppStatus.CHECKING -> Color(0xFFFF9800) to "…"
-        AppStatus.UP_TO_DATE -> Color(0xFF2E7D32) to "À jour"
-        AppStatus.UPDATE_AVAILABLE -> Color(0xFF1565C0) to "MAJ dispo"
-        AppStatus.NOT_INSTALLED -> Color(0xFF6A1B9A) to "À installer"
-        AppStatus.DOWNLOADING -> Color(0xFFFF9800) to "Téléchargement…"
-        AppStatus.READY -> Color(0xFF00838F) to "Prêt"
-        AppStatus.INSTALLING -> Color(0xFF00838F) to "Installation…"
-        AppStatus.ERROR -> Color(0xFFC62828) to "Erreur"
+private fun detailLine(state: AppUiState): String {
+    val e = state.entry
+    val taille = formatTaille(e.sizeBytes)
+    val installed = state.installedVersion
+    return when {
+        installed == null -> "Non installée · v${e.version} · $taille"
+        state.status == AppStatus.UPDATE_AVAILABLE -> "v$installed → v${e.version} · $taille"
+        else -> "v$installed · $taille"
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            imageVector = when (status) {
-                AppStatus.UP_TO_DATE -> Icons.Default.CheckCircle
-                AppStatus.ERROR -> Icons.Default.Error
-                else -> Icons.Default.SystemUpdate
-            },
-            contentDescription = null,
-            tint = color,
-            modifier = Modifier.size(18.dp),
-        )
-        Spacer(Modifier.width(4.dp))
-        Text(text, color = color, style = MaterialTheme.typography.bodySmall)
-    }
+}
+
+private fun formatTaille(bytes: Long): String {
+    if (bytes <= 0) return ""
+    val mo = bytes / 1_048_576.0
+    return if (mo >= 10) "%.0f Mo".format(mo) else "%.1f Mo".format(mo)
 }
 
 private fun openInstallSettings(context: Context) {

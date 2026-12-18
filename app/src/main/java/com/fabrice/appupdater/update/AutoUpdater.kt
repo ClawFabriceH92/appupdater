@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 /**
  * Téléchargement direct (HttpURLConnection) et installation (FileProvider +
@@ -22,11 +24,14 @@ import java.net.URL
 object AutoUpdater {
 
     private const val MAX_REDIRECTS = 6
+    private const val MAX_ATTEMPTS = 3
 
     /**
      * Télécharge l'APK dans [dest] et renvoie true s'il est complet et valide.
      * Écrit d'abord un `.part` : [dest] n'existe que si le fichier est bon, donc
      * jamais d'APK tronqué présenté à l'installateur.
+     * 3 tentatives sur 5xx / erreur réseau (le CDN GitHub renvoie des 502/503/504
+     * passagers) ; un 404 reste définitif.
      */
     suspend fun downloadToFile(
         url: String,
@@ -34,15 +39,46 @@ object AutoUpdater {
         onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
     ): Boolean = withContext(Dispatchers.IO) {
         val part = File(dest.parentFile, dest.name + ".part")
-        var conn: HttpURLConnection? = null
         try {
             dest.parentFile?.mkdirs()
+            for (attempt in 1..MAX_ATTEMPTS) {
+                part.delete()
+                val res = tryDownloadOnce(url, part, onProgress)
+                if (res.code == 200 && res.ok) {
+                    dest.delete()
+                    if (part.renameTo(dest)) return@withContext true
+                    part.delete()
+                    return@withContext false
+                }
+                part.delete()
+                if (!res.retryable || attempt == MAX_ATTEMPTS) return@withContext false
+                delay(1_000L * attempt)
+            }
+            false
+        } catch (_: Exception) {
             part.delete()
-            conn = openFollowingRedirects(url) ?: return@withContext false
+            dest.delete()
+            false
+        }
+    }
 
+    private data class DownloadResult(val code: Int, val ok: Boolean, val retryable: Boolean)
+
+    /** Un essai : 200 + fichier complet + en-tête ZIP, sinon le code et si on peut retenter. */
+    private fun tryDownloadOnce(
+        url: String,
+        part: File,
+        onProgress: (Long, Long) -> Unit,
+    ): DownloadResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            val opened = openFollowingRedirects(url)
+            conn = opened.first
+            if (conn == null) {
+                val code = opened.second
+                return DownloadResult(code, false, retryable = code == -1 || code >= 500)
+            }
             val announced = conn.contentLengthLong
-            // Content-Length décrit le flux compressé : la comparaison finale
-            // n'a de sens que si le serveur n'a rien compressé.
             val encoded = !conn.getHeaderField("Content-Encoding").isNullOrBlank()
             var downloaded = 0L
             conn.inputStream.use { input ->
@@ -58,53 +94,50 @@ object AutoUpdater {
                     output.flush()
                 }
             }
-
             val complete = downloaded > 0L && (encoded || announced <= 0L || downloaded == announced)
-            if (!complete || !looksLikeApk(part)) {
-                part.delete()
-                return@withContext false
-            }
-            dest.delete()
-            if (!part.renameTo(dest)) {
-                part.delete()
-                return@withContext false
-            }
-            true
+            DownloadResult(200, complete && looksLikeApk(part), retryable = !complete)
         } catch (_: Exception) {
-            part.delete()
-            dest.delete()
-            false
+            DownloadResult(-1, false, retryable = true)
         } finally {
             conn?.disconnect()
         }
     }
 
-    /** Suit les redirections à la main : GitHub change de domaine, parfois de protocole. */
-    private fun openFollowingRedirects(url: String): HttpURLConnection? {
+    /**
+     * Suit les redirections à la main : GitHub change de domaine, parfois de
+     * protocole. Renvoie (connexion, 200) ou (null, code), -1 pour erreur réseau.
+     */
+    private fun openFollowingRedirects(url: String): Pair<HttpURLConnection?, Int> {
         var current = url
         repeat(MAX_REDIRECTS) {
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", "AppUpdater")
-                setRequestProperty("Accept", "*/*")
-                // Pas de gzip : le Content-Length reste comparable aux octets écrits.
-                setRequestProperty("Accept-Encoding", "identity")
-            }
-            val code = conn.responseCode
-            if (code in 300..399) {
-                val location = conn.getHeaderField("Location")
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("User-Agent", "AppUpdater")
+                    setRequestProperty("Accept", "*/*")
+                    // Pas de gzip : le Content-Length reste comparable aux octets écrits.
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (location.isNullOrBlank()) return null to 404
+                    current = URL(URL(current), location).toString()
+                    return@repeat
+                }
+                if (code in 200..299) return conn to 200
                 conn.disconnect()
-                if (location.isNullOrBlank()) return null
-                current = URL(URL(current), location).toString()
-                return@repeat
+                return null to code
+            } catch (_: Exception) {
+                conn?.disconnect()
+                return null to -1
             }
-            if (code in 200..299) return conn
-            conn.disconnect()
-            return null
         }
-        return null
+        return null to 404
     }
 
     /** En-tête ZIP « PK », lu sans charger l'APK entier en mémoire. */
@@ -123,6 +156,40 @@ object AutoUpdater {
         }
     } catch (_: Exception) {
         false
+    }
+
+    /**
+     * Contrôle l'APK téléchargé avant de lancer l'installateur : bon paquet,
+     * empreinte conforme au catalogue. Renvoie null si tout est bon.
+     */
+    fun validateApk(
+        context: Context,
+        file: File,
+        expectedPackage: String,
+        expectedSha256: String,
+    ): String? {
+        val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            ?: return "APK illisible"
+        if (info.packageName != expectedPackage) {
+            return "APK inattendu (${info.packageName})"
+        }
+        if (expectedSha256.isNotBlank() && !sha256(file).equals(expectedSha256, ignoreCase = true)) {
+            return "Empreinte différente du catalogue"
+        }
+        return null
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     /**

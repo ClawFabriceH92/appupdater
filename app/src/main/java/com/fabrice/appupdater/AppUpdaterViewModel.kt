@@ -4,17 +4,16 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.fabrice.appupdater.update.AutoUpdater
+import com.fabrice.appupdater.update.CatalogLoader
 import com.fabrice.appupdater.update.UpdateChecker
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 enum class AppStatus { CHECKING, UP_TO_DATE, UPDATE_AVAILABLE, NOT_INSTALLED, DOWNLOADING, READY, INSTALLING, ERROR }
@@ -26,6 +25,7 @@ data class AppUiState(
     val apkUrl: String? = null,
     val status: AppStatus = AppStatus.CHECKING,
     val message: String = "",
+    val progress: Int = -1,                 // 0..100 pendant le téléchargement, -1 sinon
 )
 
 /** Un APK téléchargé, en attente de passage devant l'installateur système. */
@@ -38,7 +38,7 @@ data class PendingInstall(
 
 class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val _apps = MutableStateFlow<List<AppUiState>>(AppCatalog.apps.map { AppUiState(entry = it) })
+    private val _apps = MutableStateFlow<List<AppUiState>>(emptyList())
     val apps: StateFlow<List<AppUiState>> = _apps.asStateFlow()
 
     private val _checking = MutableStateFlow(false)
@@ -59,7 +59,10 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
     val installRequest: StateFlow<PendingInstall?> = _installRequest.asStateFlow()
 
     private val queue = ArrayDeque<PendingInstall>()
+    private val targetQueue = ArrayDeque<AppUiState>()
     private var current: PendingInstall? = null
+    private var totalTargets = 0
+    private var completedTargets = 0
     private var installedCount = 0
     private var skippedCount = 0
 
@@ -77,34 +80,34 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
         _apps.update { list -> list.map { if (it.entry.packageName == pkg) transform(it) else it } }
     }
 
+    private fun isActionable(status: AppStatus): Boolean =
+        status == AppStatus.UPDATE_AVAILABLE || status == AppStatus.NOT_INSTALLED || status == AppStatus.ERROR
+
     // ---------------------------------------------------------------- check
 
-    /** Vérifie toutes les apps : version installée + dernière version GitHub. */
+    /** Charge le catalogue (réseau, repli cache) puis compare aux versions installées. */
     fun checkAll() {
         if (_checking.value || _updating.value) return
         _checking.value = true
-        _statusLine.value = "Vérification…"
-        _apps.update { list -> list.map { it.copy(status = AppStatus.CHECKING, message = "") } }
+        _statusLine.value = "Chargement du catalogue…"
         viewModelScope.launch {
             try {
-                coroutineScope {
-                    _apps.value.map { state ->
-                        async(Dispatchers.IO) {
-                            val installed = installedVersion(state.entry.packageName)
-                            val result = UpdateChecker.latestRelease(state.entry.repo)
-                            setState(state.entry.packageName) { resolve(it, installed, result) }
-                        }
-                    }.awaitAll()
+                val result = CatalogLoader.load(getApplication())
+                if (result.apps.isEmpty()) {
+                    _statusLine.value = "⚠️ ${result.warning ?: "Catalogue indisponible"}"
+                    return@launch
                 }
-                val list = _apps.value
-                val pending = list.count {
-                    it.status == AppStatus.UPDATE_AVAILABLE || it.status == AppStatus.NOT_INSTALLED
+                val states = withContext(Dispatchers.IO) {
+                    result.apps.map { resolve(it) }
                 }
-                val failed = list.count { it.status == AppStatus.ERROR }
+                _apps.value = sortStates(states)
+                val pending = states.count { it.status == AppStatus.UPDATE_AVAILABLE || it.status == AppStatus.NOT_INSTALLED }
                 _statusLine.value = when {
-                    pending > 0 -> "$pending mise(s) à jour disponible(s) — « Tout mettre à jour »"
-                    failed > 0 -> "À jour, mais $failed app(s) non vérifiée(s)."
-                    else -> "✅ Tout est à jour"
+                    pending > 0 -> "${states.size} apps · $pending à installer ou mettre à jour"
+                    else -> "✅ ${states.size} apps · tout est installé et à jour"
+                }
+                if (result.warning != null && pending == 0) {
+                    _statusLine.value = "✅ ${states.size} apps à jour · ${result.warning}"
                 }
             } catch (e: Exception) {
                 _statusLine.value = "Vérification interrompue : ${e.message ?: "erreur inconnue"}"
@@ -114,63 +117,57 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun resolve(
-        state: AppUiState,
-        installed: String?,
-        result: UpdateChecker.Result,
-    ): AppUiState = when (result) {
-        is UpdateChecker.Result.Found -> {
-            val release = result.release
-            val base = state.copy(
-                installedVersion = installed,
-                latestVersion = release.version,
-                apkUrl = release.apkUrl,
-                message = "",
-            )
-            when {
-                installed == null -> base.copy(status = AppStatus.NOT_INSTALLED)
-                UpdateChecker.compareVersions(release.version, installed) > 0 ->
-                    base.copy(status = AppStatus.UPDATE_AVAILABLE)
-                else -> base.copy(status = AppStatus.UP_TO_DATE)
-            }
+    private fun resolve(entry: AppEntry): AppUiState {
+        val installed = installedVersion(entry.packageName)
+        val base = AppUiState(
+            entry = entry,
+            installedVersion = installed,
+            latestVersion = entry.version,
+            apkUrl = entry.apkUrl,
+        )
+        return when {
+            installed == null -> base.copy(status = AppStatus.NOT_INSTALLED)
+            UpdateChecker.compareVersions(entry.version, installed) > 0 -> base.copy(status = AppStatus.UPDATE_AVAILABLE)
+            else -> base.copy(status = AppStatus.UP_TO_DATE)
         }
+    }
 
-        UpdateChecker.Result.NoRelease -> state.copy(
-            installedVersion = installed,
-            latestVersion = null,
-            apkUrl = null,
-            status = AppStatus.ERROR,
-            message = "Aucune release avec APK",
-        )
-
-        UpdateChecker.Result.RateLimited -> state.copy(
-            installedVersion = installed,
-            status = AppStatus.ERROR,
-            message = "Quota GitHub atteint — réessaie dans une heure",
-        )
-
-        UpdateChecker.Result.NetworkError -> state.copy(
-            installedVersion = installed,
-            status = AppStatus.ERROR,
-            message = "Réseau indisponible",
+    /** À installer / à mettre à jour d'abord ; AppUpdater (qui se met à jour en dernier) à la fin. */
+    private fun sortStates(list: List<AppUiState>): List<AppUiState> {
+        val self = getApplication<Application>().packageName
+        return list.sortedWith(
+            compareBy(
+                { if (isActionable(it.status)) 0 else 1 },
+                { if (it.entry.packageName == self) 1 else 0 },
+                { it.entry.label.lowercase() },
+            )
         )
     }
 
-    // ------------------------------------------------------------- download
+    // ------------------------------------------------------------- install
 
-    /** Télécharge les APK (téléchargement direct, vérifié) puis installe en cascade. */
-    fun updateAll() {
+    /** Installe ou met à jour une seule app. */
+    fun installOne(packageName: String) {
         if (_updating.value || _checking.value) return
-        if (!AutoUpdater.canRequestInstalls(getApplication())) {
-            _statusLine.value = "Autorise d'abord l'installation d'apps inconnues (paramètres)."
+        val state = _apps.value.firstOrNull { it.entry.packageName == packageName } ?: return
+        if (!isActionable(state.status)) return
+        startBatch(listOf(state))
+    }
+
+    /** Installe toutes les apps non installées et toutes les mises à jour disponibles. */
+    fun installAll() {
+        if (_updating.value || _checking.value) return
+        val targets = _apps.value.filter { isActionable(it.status) }
+        if (targets.isEmpty()) {
+            _statusLine.value = "Rien à installer — tout est à jour."
             return
         }
-        val targets = _apps.value.filter {
-            (it.status == AppStatus.UPDATE_AVAILABLE || it.status == AppStatus.NOT_INSTALLED) &&
-                it.apkUrl != null
-        }
-        if (targets.isEmpty()) {
-            _statusLine.value = "Rien à mettre à jour."
+        startBatch(targets)
+    }
+
+    private fun startBatch(targets: List<AppUiState>) {
+        if (!AutoUpdater.canRequestInstalls(getApplication())) {
+            _statusLine.value = "Autorise d'abord l'installation d'apps inconnues (paramètres)."
             return
         }
         _updating.value = true
@@ -178,88 +175,93 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
         current = null
         installedCount = 0
         skippedCount = 0
+        targetQueue.clear()
+        targetQueue.addAll(targets)
+        totalTargets = targets.size
+        completedTargets = 0
 
         viewModelScope.launch {
             try {
-                val dir = updatesDir()
                 // Ménage : APK laissés par une session précédente.
-                dir.listFiles()?.forEach { it.delete() }
-
-                val total = targets.size
-                var done = 0
-                _statusLine.value = "Téléchargement 0/$total…"
-                targets.forEach { state ->
-                    val url = state.apkUrl ?: return@forEach
-                    setState(state.entry.packageName) {
-                        it.copy(status = AppStatus.DOWNLOADING, message = "")
-                    }
-                    val dest = File(dir, "${safeName(state.entry.label)}-v${state.latestVersion ?: "0"}.apk")
-                    var lastPercent = -1
-                    val position = done + 1
-                    val ok = AutoUpdater.downloadToFile(url, dest) { downloaded, size ->
-                        if (size > 0) {
-                            val percent = (downloaded * 100 / size).toInt()
-                            if (percent != lastPercent) {
-                                lastPercent = percent
-                                _statusLine.value =
-                                    "Téléchargement $position/$total — ${state.entry.label} $percent %"
-                            }
-                        }
-                    }
-                    if (ok) {
-                        queue.addLast(
-                            PendingInstall(
-                                packageName = state.entry.packageName,
-                                label = state.entry.label,
-                                version = state.latestVersion,
-                                file = dest,
-                            )
-                        )
-                        setState(state.entry.packageName) {
-                            it.copy(status = AppStatus.READY, message = "APK prêt")
-                        }
-                    } else {
-                        setState(state.entry.packageName) {
-                            it.copy(status = AppStatus.ERROR, message = "Téléchargement échoué")
-                        }
-                    }
-                    done++
-                    _statusLine.value = "Téléchargement $done/$total…"
-                }
-
-                if (queue.isEmpty()) {
-                    finishBatch("❌ Aucun APK téléchargé — vérifie la connexion et réessaie.")
-                    return@launch
-                }
-                _statusLine.value = "${queue.size} APK prêt(s) — installation…"
-                installNext()
+                updatesDir().listFiles()?.forEach { it.delete() }
+                downloadNextTarget()
             } catch (e: Exception) {
                 finishBatch("Téléchargement interrompu : ${e.message ?: "erreur inconnue"}")
             }
         }
     }
 
-    private fun safeName(label: String): String =
-        label.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "app" }
-
-    // -------------------------------------------------------------- install
-
-    /** Passe l'APK suivant à l'installateur système, ou clôt la campagne. */
-    private fun installNext() {
-        if (!AutoUpdater.canRequestInstalls(getApplication())) {
-            finishBatch("Autorise l'installation d'apps inconnues pour continuer.")
-            return
-        }
-        val next = queue.removeFirstOrNull()
+    /** Télécharge la prochaine cible, vérifie l'APK, puis le passe à l'installateur. */
+    private suspend fun downloadNextTarget() {
+        val next = targetQueue.removeFirstOrNull()
         if (next == null) {
             finishBatch(null)
             return
         }
-        current = next
-        setState(next.packageName) { it.copy(status = AppStatus.INSTALLING, message = "À valider…") }
-        _statusLine.value = "Installation de ${next.label} — valide dans la fenêtre Android."
-        _installRequest.value = next
+        if (!AutoUpdater.canRequestInstalls(getApplication())) {
+            finishBatch("Autorise l'installation d'apps inconnues pour continuer.")
+            return
+        }
+        val entry = next.entry
+        val position = completedTargets + 1
+        setState(entry.packageName) {
+            it.copy(status = AppStatus.DOWNLOADING, message = "", progress = 0)
+        }
+        _statusLine.value = "Téléchargement $position/$totalTargets — ${entry.label}"
+
+        val dest = File(updatesDir(), "${safeName(entry.label)}-v${entry.version}.apk")
+        var lastPercent = -1
+        val ok = AutoUpdater.downloadToFile(entry.apkUrl, dest) { downloaded, announced ->
+            val size = if (announced > 0) announced else entry.sizeBytes
+            if (size > 0) {
+                val percent = (downloaded * 100 / size).toInt().coerceIn(0, 100)
+                if (percent != lastPercent) {
+                    lastPercent = percent
+                    setState(entry.packageName) { it.copy(progress = percent) }
+                }
+            }
+        }
+        if (!ok) {
+            completedTargets++
+            skippedCount++
+            setState(entry.packageName) {
+                it.copy(status = AppStatus.ERROR, message = "Téléchargement échoué", progress = -1)
+            }
+            downloadNextTarget()
+            return
+        }
+
+        val error = withContext(Dispatchers.IO) {
+            AutoUpdater.validateApk(getApplication(), dest, entry.packageName, entry.sha256)
+        }
+        if (error != null) {
+            dest.delete()
+            completedTargets++
+            skippedCount++
+            setState(entry.packageName) {
+                it.copy(status = AppStatus.ERROR, message = error, progress = -1)
+            }
+            downloadNextTarget()
+            return
+        }
+
+        val pending = PendingInstall(
+            packageName = entry.packageName,
+            label = entry.label,
+            version = entry.version,
+            file = dest,
+        )
+        queue.addLast(pending)
+        current = pending
+        setState(entry.packageName) {
+            it.copy(status = AppStatus.INSTALLING, message = "À valider…", progress = -1)
+        }
+        _statusLine.value = "Installation $position/$totalTargets — ${entry.label} : valide dans la fenêtre Android."
+        _installRequest.value = pending
     }
+
+    private fun safeName(label: String): String =
+        label.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "app" }
 
     /** L'Activity a lancé l'installateur : la demande est consommée. */
     fun onInstallerLaunched() {
@@ -303,22 +305,22 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }
-            installNext()
+            completedTargets++
+            downloadNextTarget()
         }
     }
 
     /** L'installateur n'a pas pu être ouvert. */
     fun onInstallerFailed(reason: String) {
-        val failed = current
+        val failed = current ?: return
         current = null
-        if (failed != null) {
-            failed.file.delete()
-            skippedCount++
-            setState(failed.packageName) {
-                it.copy(status = AppStatus.ERROR, message = "Installation impossible : $reason")
-            }
+        failed.file.delete()
+        skippedCount++
+        setState(failed.packageName) {
+            it.copy(status = AppStatus.ERROR, message = "Installation impossible : $reason")
         }
-        installNext()
+        completedTargets++
+        viewModelScope.launch { downloadNextTarget() }
     }
 
     private fun isUpToDate(installed: String?, target: String?): Boolean =
@@ -327,6 +329,7 @@ class AppUpdaterViewModel(app: Application) : AndroidViewModel(app) {
     private fun finishBatch(error: String?) {
         current = null
         queue.clear()
+        targetQueue.clear()
         _installRequest.value = null
         _updating.value = false
         updatesDir().listFiles()?.forEach { it.delete() }
