@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-20T05:16:33Z",
+  "generatedAt": "2026-12-21T05:15:25Z",
   "apps": [
     {
       "repo": "ClawFabriceH92/appupdater",
@@ -240,13 +240,13 @@
       "name": "plan3d",
       "label": "Plan3D",
       "packageName": "fr.fh.plan3d",
-      "version": "1.0.0",
-      "tag": "v1.0.0",
-      "apkName": "plan3d-v1.0.0.apk",
-      "apkUrl": "https://github.com/ClawFabriceH92/plan3d/releases/download/v1.0.0/plan3d-v1.0.0.apk",
-      "sizeBytes": 11611618,
-      "sha256": "cf682d363c62c6ca68b8af8c0fcebd7b88f3b318bdf486fc13f64b429d914295",
-      "publishedAt": "2026-12-19T20:43:04Z"
+      "version": "1.0.2",
+      "tag": "v1.0.2",
+      "apkName": "plan3d-v1.0.2.apk",
+      "apkUrl": "https://github.com/ClawFabriceH92/plan3d/releases/download/v1.0.2/plan3d-v1.0.2.apk",
+      "sizeBytes": 11628002,
+      "sha256": "d00a84d08bdcd00db8d836eff9d4451be70a1c541ec24493e110b5ecd21a6c64",
+      "publishedAt": "2026-12-20T10:43:42Z"
     },
     {
       "repo": "ClawFabriceH92/plansms",
