@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-21T05:15:25Z",
+  "generatedAt": "2026-12-22T05:15:30Z",
   "apps": [
     {
       "repo": "ClawFabriceH92/appupdater",
@@ -266,12 +266,12 @@
       "name": "jeu-reconnaissance",
       "label": "Reconnaissance",
       "packageName": "fr.jeu.reconnaissance.visages",
-      "version": "1.4.3",
+      "version": "1.5.0",
       "tag": "latest",
       "apkName": "app-release.apk",
       "apkUrl": "https://github.com/ClawFabriceH92/jeu-reconnaissance/releases/download/latest/app-release.apk",
       "sizeBytes": 11327660,
-      "sha256": "87a33468840667a24d0dd707258325b0699480bba7e4dfcd29c182432b473ffe",
+      "sha256": "f93238dae3d269502ce71dd196f587c075c20c933443ccde7fbbc843e7ca542c",
       "publishedAt": "2026-10-25T13:23:00Z"
     },
     {
