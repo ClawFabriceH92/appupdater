@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-22T05:15:30Z",
+  "generatedAt": "2026-12-23T05:15:26Z",
   "apps": [
     {
       "repo": "ClawFabriceH92/appupdater",
@@ -52,6 +52,19 @@
       "sizeBytes": 37375894,
       "sha256": "3f6d2e9ff85bad99883b82cd0028168c3834cde613d8681c7c12cedf73b441b3",
       "publishedAt": "2026-09-25T17:32:30Z"
+    },
+    {
+      "repo": "ClawFabriceH92/cadran",
+      "name": "cadran",
+      "label": "Cadran",
+      "packageName": "com.trucdecomptable.cadran",
+      "version": "1.0.0",
+      "tag": "v1.0.0",
+      "apkName": "cadran-v1.0.0.apk",
+      "apkUrl": "https://github.com/ClawFabriceH92/cadran/releases/download/v1.0.0/cadran-v1.0.0.apk",
+      "sizeBytes": 2138629,
+      "sha256": "0feefb8363acdeb5eacefbd8f991796747b1aa074af7761de792d67d01e3af8d",
+      "publishedAt": "2026-12-22T19:55:49Z"
     },
     {
       "repo": "ClawFabriceH92/carnet-sante",
